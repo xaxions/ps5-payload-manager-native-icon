@@ -108,6 +108,7 @@ jobs:
           EOF
 
           cd /tmp/upstream
+          sed -i 's|ftp\.gnu\.org/gnu/libmicrohttpd|mirrors.kernel.org/gnu/libmicrohttpd|g' build_deps.sh
           bash build_deps.sh
           make frontend-build
           make clean all
