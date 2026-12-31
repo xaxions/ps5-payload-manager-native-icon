@@ -48,6 +48,16 @@ jobs:
           # Replace only the PS5 homescreen icon (leave stock web UI icon untouched)
           cp custom/icon0.png /tmp/upstream/assets/icon0.png
 
+          # Allow custom pldmgr entries in third-party repositories
+          python3 - << 'EOF'
+          p = "/tmp/upstream/src/repository.c"
+          s = open(p).read()
+          target = "is_pldmgr_name(entry->id) || is_pldmgr_name(entry->name) || is_pldmgr_name(entry->filename) ||"
+          assert target in s, "Could not find is_pldmgr_name filter in src/repository.c"
+          open(p, "w").write(s.replace(target, "", 1))
+          print("Successfully patched src/repository.c")
+          EOF
+
           cd /tmp/upstream
           bash build_deps.sh
           make frontend-build
@@ -94,7 +104,7 @@ jobs:
              .name = "xaxions" |
              .icons_url = "icons.json" |
              .payloads = (
-               [(.payloads // [])[] | select(.id != $id)] + [{
+               [(.payloads // [])[] | select(.id != $id and .id != "ps5-pm-native-icon")] + [{
                  id: $id,
                  name: $name,
                  filename: $filename,
