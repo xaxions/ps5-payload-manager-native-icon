@@ -59,6 +59,8 @@ jobs:
           # 1. Patch C backend: allow custom pldmgr entries & accept xaxions-payloads for self-update
           c_patched = False
           for f in pathlib.Path("/tmp/upstream/src").glob("*.c"):
+              if f.name == "utils.c":
+                  continue
               txt = f.read_text()
               orig = txt
               if "is_pldmgr_name(entry->id) || is_pldmgr_name(entry->name) || is_pldmgr_name(entry->filename) ||" in txt:
