@@ -36,6 +36,7 @@ jobs:
           sudo apt-get install -y -qq clang lld llvm cmake ninja-build pkg-config xz-utils python3 curl unzip wget >/dev/null
 
           GH_HOST="github.com"
+          RAW_HOST="raw.githubusercontent.com"
           SDK_URL="https://${GH_HOST}/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip"
           curl -fL "$SDK_URL" -o /tmp/ps5-payload-sdk.zip
           sudo unzip -q /tmp/ps5-payload-sdk.zip -d /opt
@@ -48,38 +49,62 @@ jobs:
           # Replace only the PS5 homescreen icon (leave stock web UI icon untouched)
           cp custom/icon0.png /tmp/upstream/assets/icon0.png
 
-          # Allow custom pldmgr entries in third-party repositories (C backend + React frontend)
-          python3 - << 'EOF'
-          import pathlib, re
+          # Enable 1-click self-updates from xaxions-payloads (C backend + React frontend)
+          CUSTOM_REPO_URL="https://${RAW_HOST}/xaxions/xaxions-payloads/main/repo.json"
+          CUSTOM_REPO_URL="$CUSTOM_REPO_URL" python3 - << 'EOF'
+          import os, pathlib, re
 
-          p = pathlib.Path("/tmp/upstream/src/repository.c")
-          s = p.read_text()
-          target = "is_pldmgr_name(entry->id) || is_pldmgr_name(entry->name) || is_pldmgr_name(entry->filename) ||"
-          assert target in s, "Could not find is_pldmgr_name filter in src/repository.c"
-          p.write_text(s.replace(target, "", 1))
-          print("Patched C backend filter in src/repository.c")
+          custom_url = os.environ["CUSTOM_REPO_URL"]
 
-          patched_fe = False
+          # 1. Patch C backend: allow custom pldmgr entries & accept xaxions-payloads for self-update
+          c_patched = False
+          for f in pathlib.Path("/tmp/upstream/src").glob("*.c"):
+              txt = f.read_text()
+              orig = txt
+              if "is_pldmgr_name(entry->id) || is_pldmgr_name(entry->name) || is_pldmgr_name(entry->filename) ||" in txt:
+                  txt = txt.replace(
+                      "is_pldmgr_name(entry->id) || is_pldmgr_name(entry->name) || is_pldmgr_name(entry->filename) ||",
+                      "",
+                      1
+                  )
+              if "is_pldmgr_official_source(" in txt:
+                  txt = re.sub(
+                      r'is_pldmgr_official_source\(([^)]+)\)',
+                      rf'(is_pldmgr_official_source(\1) || !strcmp(\1, "{custom_url}"))',
+                      txt
+                  )
+              if txt != orig:
+                  f.write_text(txt)
+                  c_patched = True
+                  print("Patched C file:", f)
+          assert c_patched, "Failed to patch C self-update rules"
+
+          # 2. Patch React frontend: treat xaxions-payloads as valid self-update source
+          fe_patched = False
           for f in pathlib.Path("/tmp/upstream/frontend/src").rglob("*"):
               if f.is_file() and f.suffix in {".js", ".jsx", ".ts", ".tsx"}:
                   txt = f.read_text()
-                  if '"payload-manager"' in txt and '"pldmgr"' in txt:
-                      new_txt, n = re.subn(
-                          r'(startsWith\(\s*["\']pldmgr["\']\s*\))',
-                          r'startsWith("__never_match_pldmgr__")',
-                          txt
+                  if "ps5-payloads-mirror/payloads_v2.json" in txt:
+                      txt = txt.replace(
+                          '"https://github.io"',
+                          f'"https://github.io" || normalized === "{custom_url}"'
                       )
-                      new_txt, n2 = re.subn(
-                          r'(includes\(\s*["\']payload[-_ ]?manager["\']\s*\))',
-                          r'includes("__never_match_pm__")',
-                          new_txt,
-                          flags=re.IGNORECASE
-                      )
-                      if n or n2:
-                          f.write_text(new_txt)
-                          patched_fe = True
-                          print(f"Patched frontend filter ({n+n2} rules) in {f}")
-          assert patched_fe, "Could not find frontend pldmgr filter in frontend/src"
+                      f.write_text(txt)
+                      fe_patched = True
+                      print("Patched frontend self-update source in:", f)
+          if not fe_patched:
+              # Fallback: disable frontend pldmgr card hiding filter if exact helper structure differs
+              for f in pathlib.Path("/tmp/upstream/frontend/src").rglob("*"):
+                  if f.is_file() and f.suffix in {".js", ".jsx", ".ts", ".tsx"}:
+                      txt = f.read_text()
+                      if '"payload-manager"' in txt and '"pldmgr"' in txt:
+                          new_txt, n = re.subn(r'startsWith\(\s*["\']pldmgr["\']\s*\)', 'startsWith("__never_match__")', txt)
+                          new_txt, n2 = re.subn(r'includes\(\s*["\']payload[-_ ]?manager["\']\s*\)', 'includes("__never_match__")', new_txt, flags=re.IGNORECASE)
+                          if n or n2:
+                              f.write_text(new_txt)
+                              fe_patched = True
+                              print("Patched frontend display filter in:", f)
+          assert fe_patched, "Failed to patch frontend self-update rules"
           EOF
 
           cd /tmp/upstream
@@ -96,7 +121,8 @@ jobs:
           TODAY=$(date -u +%Y-%m-%d)
           REPO_URL=$(gh repo view "${{ github.repository }}" --json url -q .url)
 
-          gh release delete "$UPSTREAM_TAG" --repo "${{ github.repository }}" --cleanup-tag --yes 2>/dev/null || true sleep 2
+          gh release delete "$UPSTREAM_TAG" --repo "${{ github.repository }}" --cleanup-tag --yes 2>/dev/null || true
+          sleep 2
           gh release create "$UPSTREAM_TAG" "/tmp/upstream/$ELF_FILE" --repo "${{ github.repository }}" --target main --title "$UPSTREAM_TAG (Custom Icon)" --notes "Automated build of $UPSTREAM_REPO ($UPSTREAM_TAG) with custom icon0.png."
 
           GH_TOKEN="$SYNC_TOKEN" gh repo clone xaxions/xaxions-payloads /tmp/payloads-repo
@@ -116,7 +142,7 @@ jobs:
           json.dump(data, open("icons.json", "w"), indent=2)
           EOF
 
-          jq --arg id "payload-manager-native-icon" \
+          jq --arg id "pldmgr" \
              --arg name "PS5 Payload Manager (Native Icon)" \
              --arg filename "$ELF_FILE" \
              --arg url "$REPO_URL/releases/download/$UPSTREAM_TAG/$ELF_FILE" \
@@ -128,7 +154,7 @@ jobs:
              .name = "xaxions" |
              .icons_url = "icons.json" |
              .payloads = (
-               [(.payloads // [])[] | select(.id != $id and .id != "ps5-pm-native-icon")] + [{
+               [(.payloads // [])[] | select(.id != $id and .id != "payload-manager-native-icon" and .id != "ps5-pm-native-icon")] + [{
                  id: $id,
                  name: $name,
                  filename: $filename,
@@ -148,4 +174,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.${GH_HOST}"
           git add repo.json icons.json
-          git diff --cached --quiet || (git commit -m "Update payload-manager-native-icon to $UPSTREAM_TAG" && GH_TOKEN="$SYNC_TOKEN" git -c credential.helper='!gh auth git-credential' push)
+          git diff --cached --quiet || (git commit -m "Update pldmgr (native icon) to $UPSTREAM_TAG" && GH_TOKEN="$SYNC_TOKEN" git -c credential.helper='!gh auth git-credential' push)
