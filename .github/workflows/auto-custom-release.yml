@@ -102,7 +102,7 @@ jobs:
                  description: "PS5 Payload Manager with custom native-style icon.",
                  version: $version,
                  last_update: $date,
-                 category: "Payload Loaders",
+                 category: "Utilities",
                  checksum: $checksum,
                  author: "xaxions (forked from itsPLK)",
                  source: $source,
