@@ -82,7 +82,7 @@ jobs:
           TODAY=$(date -u +%Y-%m-%d)
           REPO_URL=$(gh repo view "${{ github.repository }}" --json url -q .url)
 
-          gh release delete "$UPSTREAM_TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
+          gh release delete "$UPSTREAM_TAG" --repo "${{ github.repository }}" --cleanup-tag --yes 2>/dev/null || true sleep 2
           gh release create "$UPSTREAM_TAG" "/tmp/upstream/$ELF_FILE" --repo "${{ github.repository }}" --target main --title "$UPSTREAM_TAG (Custom Icon)" --notes "Automated build of $UPSTREAM_REPO ($UPSTREAM_TAG) with custom icon0.png."
 
           GH_TOKEN="$SYNC_TOKEN" gh repo clone xaxions/xaxions-payloads /tmp/payloads-repo
