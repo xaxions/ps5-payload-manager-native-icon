@@ -1,0 +1,116 @@
+name: Auto-Sync & Build Custom Icon Release
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build custom icon release & update xaxions-payloads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_TOKEN: ${{ secrets.REPO_SYNC_TOKEN }}
+        run: |
+          UPSTREAM_REPO="itsPLK/ps5-payload-manager"
+          UPSTREAM_TAG=$(gh release list --repo "$UPSTREAM_REPO" --exclude-pre-releases --limit 1 --json tagName -q '.[0].tagName')
+          test -n "$UPSTREAM_TAG"
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && gh release view "$UPSTREAM_TAG" >/dev/null 2>&1; then
+            echo "Already built $UPSTREAM_TAG"
+            exit 0
+          fi
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm python3 curl unzip wget >/dev/null
+
+          GH_HOST="github.com"
+          SDK_URL="https://${GH_HOST}/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip"
+          curl -fL "$SDK_URL" -o /tmp/ps5-payload-sdk.zip
+          sudo unzip -q /tmp/ps5-payload-sdk.zip -d /opt
+          sudo chown -R "$(id -un):$(id -gn)" /opt/ps5-payload-sdk
+          export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+
+          gh repo clone "$UPSTREAM_REPO" /tmp/upstream -- --branch "$UPSTREAM_TAG" --depth 1 --recurse-submodules
+          test -f custom/icon0.png
+
+          # Replace only the PS5 homescreen icon (leave stock web UI icon untouched)
+          cp custom/icon0.png /tmp/upstream/assets/icon0.png
+
+          cd /tmp/upstream
+          make frontend-build
+          make clean all
+
+          ELF_SRC="/tmp/upstream/pldmgr.elf"
+          test -f "$ELF_SRC"
+          ELF_FILE="pldmgr_${UPSTREAM_TAG}.elf"
+          cp "$ELF_SRC" "/tmp/upstream/$ELF_FILE"
+
+          SHA256=$(sha256sum "/tmp/upstream/$ELF_FILE" | awk '{print $1}')
+          TODAY=$(date -u +%Y-%m-%d)
+          REPO_URL=$(gh repo view "${{ github.repository }}" --json url -q .url)
+
+          gh release delete "$UPSTREAM_TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
+          gh release create "$UPSTREAM_TAG" "/tmp/upstream/$ELF_FILE" --repo "${{ github.repository }}" --target main --title "$UPSTREAM_TAG (Custom Icon)" --notes "Automated build of $UPSTREAM_REPO ($UPSTREAM_TAG) with custom icon0.png."
+
+          GH_TOKEN="$SYNC_TOKEN" gh repo clone xaxions/xaxions-payloads /tmp/payloads-repo
+          cd /tmp/payloads-repo
+          pip install -q pillow
+          python3 - << 'EOF'
+          import base64, io, json
+          from PIL import Image
+          img = Image.open("/tmp/upstream/assets/icon0.png").convert("RGB").resize((96, 96), Image.Resampling.LANCZOS)
+          buf = io.BytesIO()
+          img.save(buf, format="JPEG", quality=85, optimize=True)
+          uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+          print("Icon data URI length:", len(uri))
+          try: data = json.load(open("icons.json"))
+          except Exception: data = {}
+          data.setdefault("icons", {})["payload-manager-native"] = uri
+          json.dump(data, open("icons.json", "w"), indent=2)
+          EOF
+
+          jq --arg id "payload-manager-native-icon" \
+             --arg name "PS5 Payload Manager (Native Icon)" \
+             --arg filename "$ELF_FILE" \
+             --arg url "$REPO_URL/releases/download/$UPSTREAM_TAG/$ELF_FILE" \
+             --arg version "${UPSTREAM_TAG#v}" \
+             --arg date "$TODAY" \
+             --arg checksum "$SHA256" \
+             --arg source "$REPO_URL" \
+             '
+             .name = "xaxions" |
+             .icons_url = "icons.json" |
+             .payloads = (
+               [(.payloads // [])[] | select(.id != $id)] + [{
+                 id: $id,
+                 name: $name,
+                 filename: $filename,
+                 url: $url,
+                 description: "PS5 Payload Manager with custom native-style icon.",
+                 version: $version,
+                 last_update: $date,
+                 category: "Payload Loaders",
+                 checksum: $checksum,
+                 author: "xaxions (forked from itsPLK)",
+                 source: $source,
+                 icon_key: "payload-manager-native"
+               }]
+             )
+             ' repo.json > repo.tmp.json && mv repo.tmp.json repo.json
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.${GH_HOST}"
+          git add repo.json icons.json
+          git diff --cached --quiet || (git commit -m "Update payload-manager-native-icon to $UPSTREAM_TAG" && GH_TOKEN="$SYNC_TOKEN" git -c credential.helper='!gh auth git-credential' push)
